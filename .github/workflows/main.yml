@@ -48,11 +48,10 @@ jobs:
                   applicationId = "com.pullbox.app"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "1.2"
+                  versionCode = 4
+                  versionName = "1.3"
                   ndk {
                       abiFilters.add("arm64-v8a")
-                      abiFilters.add("armeabi-v7a")
                   }
               }
               signingConfigs {
@@ -61,7 +60,7 @@ jobs:
                       storePassword = "android"
                       keyAlias = "androiddebugkey"
                       keyPassword = "android"
-                      storeType = "pkcs12"
+                      storeType = "jks"
                   }
               }
               compileOptions {
@@ -199,7 +198,7 @@ jobs:
               private var lastUri: Uri? = null
               private var lastMime = "*/*"
 
-              private val heights = listOf(1080, 720, 480)
+              private val heights = listOf(0, 2160, 1440, 1080, 720, 480)
               private val outFormats = listOf("MP3", "M4A", "WAV", "FLAC", "MP4", "WebM")
 
               // ---------- Small UI helpers ----------
@@ -374,7 +373,7 @@ jobs:
                       LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(52)).apply { leftMargin = dp(8) })
                   downloadPane.addView(linkRow, lp(6))
                   downloadPane.addView(text("Format", 13f, c.muted, true), lp(18))
-                  downloadChips = Chips(listOf("1080p", "720p", "480p", "MP3"), 4, 1)
+                  downloadChips = Chips(listOf("Best", "4K", "1440p", "1080p", "720p", "480p", "MP3", "FLAC"), 4, 3)
                   downloadPane.addView(downloadChips.view, lp(4))
                   go = button("Download", true) { start() }
                   downloadPane.addView(go, lp(20))
@@ -423,7 +422,7 @@ jobs:
                   fillFromIntent(intent)
 
                   thread {
-                      try {
+                                        try {
                           YoutubeDL.getInstance().init(application)
                           FFmpeg.getInstance().init(application)
                           ready = true
@@ -436,4 +435,256 @@ jobs:
 
               private fun showTab(convertTab: Boolean) {
                   downloadPane.visibility = if (convertTab) View.GONE else View.VISIBLE
-        
+                  convertPane.visibility = if (convertTab) View.VISIBLE else View.GONE
+                  fun style(t: TextView, on: Boolean) {
+                      t.setTextColor(if (on) c.ink else c.muted)
+                      t.background = if (on) shape(c.surface, 12) else null
+                  }
+                  style(tabDownload, !convertTab)
+                  style(tabConvert, convertTab)
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  fillFromIntent(intent)
+              }
+
+              private fun fillFromIntent(i: Intent?) {
+                  if (i?.action == Intent.ACTION_SEND) {
+                      val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                      Regex("https?://\\S+").find(t)?.let { url.setText(it.value) }
+                      showTab(false)
+                  }
+              }
+
+              private fun pasteClip() {
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  val clip = cm.primaryClip
+                  val t = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this).toString() else ""
+                  val link = Regex("https?://\\S+").find(t)?.value
+                  if (link != null) url.setText(link) else ui("No link found in the clipboard.", Tone.BAD)
+              }
+
+              // ---------- Saving ----------
+
+              private fun saveToDownloads(f: File): String {
+                  val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
+                      ?: "application/octet-stream"
+                  val values = ContentValues().apply {
+                      put(MediaStore.Downloads.DISPLAY_NAME, f.name)
+                      put(MediaStore.Downloads.MIME_TYPE, mime)
+                      put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Pullbox")
+                  }
+                  val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                      ?: throw Exception("Could not create the file in Downloads.")
+                  contentResolver.openOutputStream(uri)!!.use { out ->
+                      f.inputStream().use { it.copyTo(out) }
+                  }
+                  lastUri = uri
+                  lastMime = mime
+                  return f.name
+              }
+
+              private fun savedOk(name: String) {
+                  ui("Saved to Downloads/Pullbox: $name", Tone.OK)
+                  runOnUiThread { openBtn.visibility = View.VISIBLE }
+              }
+
+              private fun openLast() {
+                  val u = lastUri ?: return
+                  try {
+                      startActivity(
+                          Intent(Intent.ACTION_VIEW).setDataAndType(u, lastMime)
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      )
+                  } catch (e: ActivityNotFoundException) {
+                      ui("No app can open this file. It is in Downloads/Pullbox.", Tone.BAD)
+                  }
+              }
+
+              // ---------- Download ----------
+
+              private fun updateEngine() {
+                  if (!ready) { ui("Engine is still starting."); return }
+                  ui("Updating yt-dlp...")
+                  thread {
+                      try {
+                          val r = YoutubeDL.getInstance().updateYoutubeDL(application)
+                          ui("yt-dlp update: $r", Tone.OK)
+                      } catch (e: Exception) {
+                          ui("Update failed: ${e.message?.take(200)}", Tone.BAD)
+                      }
+                  }
+              }
+
+              private fun start() {
+                  val link = Regex("https?://\\S+").find(url.text.toString())?.value
+                  if (link == null) { ui("Paste a link that starts with http or https.", Tone.BAD); return }
+                  if (!ready) { ui("Engine is still starting. Wait a moment."); return }
+                  val choice = downloadChips.selected
+                  go.enable(false)
+                  bar.isIndeterminate = false
+                  bar.progress = 0
+                  ui("Starting...")
+                  val id = UUID.randomUUID().toString()
+                  val dir = File(getExternalFilesDir(null), "tmp/$id").apply { mkdirs() }
+
+                  thread {
+                      try {
+                          val req = YoutubeDLRequest(link)
+                          req.addOption("--no-playlist")
+                          req.addOption("-o", "${dir.absolutePath}/%(title).80B [%(id)s].%(ext)s")
+                          when (choice) {
+                              6 -> {
+                                  req.addOption("-f", "bestaudio/best")
+                                  req.addOption("-x")
+                                  req.addOption("--audio-format", "mp3")
+                                  req.addOption("--audio-quality", "320K")
+                              }
+                              7 -> {
+                                  req.addOption("-f", "bestaudio/best")
+                                  req.addOption("-x")
+                                  req.addOption("--audio-format", "flac")
+                              }
+                              0 -> {
+                                  req.addOption("-f", "bv*+ba/b")
+                                  req.addOption("--merge-output-format", "mp4")
+                              }
+                              else -> {
+                                  val h = heights[choice]
+                                  req.addOption(
+                                      "-f",
+                                      "bv*[height<=$h][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height<=$h]+ba/b[height<=$h]/b"
+                                  )
+                                  req.addOption("--merge-output-format", "mp4")
+                              }
+                          }
+                          YoutubeDL.getInstance().execute(req, id) { pr, _, _ ->
+                              val pct = pr.toInt().coerceIn(0, 100)
+                              runOnUiThread { bar.progress = pct }
+                              ui("Downloading $pct%")
+                          }
+                          val f = dir.listFiles()
+                              ?.filter { it.isFile && !it.name.endsWith(".part") }
+                              ?.maxByOrNull { it.length() }
+                              ?: throw Exception("Nothing was saved.")
+                          ui("Saving to Downloads...")
+                          val name = saveToDownloads(f)
+                          runOnUiThread { bar.progress = 100 }
+                          savedOk(name)
+                      } catch (e: Exception) {
+                          ui("Failed: ${e.message?.take(300)}", Tone.BAD)
+                      } finally {
+                          dir.deleteRecursively()
+                          runOnUiThread { go.enable(true) }
+                      }
+                  }
+              }
+
+              // ---------- Convert ----------
+
+              private fun pickFile() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                      putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "video/*"))
+                  }
+                  startActivityForResult(i, 1)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) {
+                      picked = data?.data
+                      pickedName = picked?.let { nameOf(it) } ?: ""
+                      pick.text = if (pickedName.isEmpty()) "Choose a file" else pickedName
+                  }
+              }
+
+              private fun nameOf(uri: Uri): String =
+                  contentResolver.query(uri, null, null, null, null)?.use { cur ->
+                      val i = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (i >= 0 && cur.moveToFirst()) cur.getString(i) else null
+                  } ?: "file"
+
+              private fun convertFile() {
+                  val src = picked
+                  if (src == null) { ui("Choose a file first.", Tone.BAD); return }
+                  if (!ready) { ui("Engine is still starting. Wait a moment."); return }
+                  val fmt = outFormats[convertChips.selected].lowercase()
+                  convert.enable(false)
+                  bar.isIndeterminate = true
+                  ui("Converting. Long videos take a while.")
+                  val dir = File(getExternalFilesDir(null), "tmp/${UUID.randomUUID()}").apply { mkdirs() }
+
+                  thread {
+                      try {
+                          val input = File(dir, "input")
+                          contentResolver.openInputStream(src)!!.use { i ->
+                              input.outputStream().use { i.copyTo(it) }
+                          }
+                          val base = pickedName.substringBeforeLast('.', pickedName).take(80).ifBlank { "converted" }
+                          val out = File(dir, "$base.$fmt")
+
+                          val args = mutableListOf(
+                              File(applicationInfo.nativeLibraryDir, "libffmpeg.so").absolutePath,
+                              "-y", "-loglevel", "error", "-nostats", "-i", input.absolutePath
+                          )
+                          when (fmt) {
+                              "mp3" -> args.addAll(listOf("-vn", "-b:a", "192k"))
+                              "m4a" -> args.addAll(listOf("-vn", "-c:a", "aac", "-b:a", "192k"))
+                              "wav", "flac" -> args.add("-vn")
+                              "mp4" -> args.addAll(listOf("-movflags", "+faststart"))
+                          }
+                          args.add(out.absolutePath)
+
+                          val pkgs = File(noBackupFilesDir, "youtubedl-android/packages")
+                          val pb = ProcessBuilder(args).redirectErrorStream(true)
+                          pb.environment()["LD_LIBRARY_PATH"] =
+                              File(pkgs, "ffmpeg/usr/lib").absolutePath + ":" + File(pkgs, "python/usr/lib").absolutePath
+                          pb.environment()["TMPDIR"] = cacheDir.absolutePath
+                          val proc = pb.start()
+                          val log = proc.inputStream.bufferedReader().readText()
+                          val code = proc.waitFor()
+                          if (code != 0 || !out.exists() || out.length() == 0L) {
+                              val last = log.lines().lastOrNull { it.isNotBlank() } ?: "ffmpeg failed (code $code)"
+                              throw Exception(last)
+                          }
+                          ui("Saving to Downloads...")
+                          savedOk(saveToDownloads(out))
+                      } catch (e: Exception) {
+                          ui("Failed: ${e.message?.take(300)}", Tone.BAD)
+                      } finally {
+                          dir.deleteRecursively()
+                          runOnUiThread { bar.isIndeterminate = false; bar.progress = 0; convert.enable(true) }
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+          echo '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' | base64 -d > app/debug.keystore
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pullbox-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Pullbox.apk
+          gh release create "apk-${{ github.run_number }}" Pullbox.apk --repo "${{ github.repository }}" --title "Pullbox APK ${{ github.run_number }}" --notes "Install Pullbox.apk on Android 10 or newer."
+          
