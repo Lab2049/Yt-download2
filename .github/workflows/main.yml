@@ -1,0 +1,439 @@
+# Builds the Pullbox Android app (APK) in the cloud. Run it from the Actions tab.
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app files
+        run: |
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "PullboxApp"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.13.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.pullbox.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.pullbox.app"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 3
+                  versionName = "1.2"
+                  ndk {
+                      abiFilters.add("arm64-v8a")
+                      abiFilters.add("armeabi-v7a")
+                  }
+              }
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                      storeType = "pkcs12"
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+
+          dependencies {
+              implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+              implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Pullbox"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.DayNight">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_bg">#0E7C66</color>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M50,30h8v22h10L54,68L40,52h10z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M36,74h36v6H36z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/pullbox/app
+          cat > app/src/main/java/com/pullbox/app/MainActivity.kt <<'EOF_FILE'
+          package com.pullbox.app
+
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ClipDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.LayerDrawable
+          import android.graphics.drawable.RippleDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.View
+          import android.webkit.MimeTypeMap
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import java.io.File
+          import java.util.UUID
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+
+              private class Palette(
+                  val bg: Int, val surface: Int, val ink: Int, val muted: Int, val line: Int,
+                  val accent: Int, val onAccent: Int, val bad: Int, val track: Int
+              )
+
+              private enum class Tone { NEUTRAL, OK, BAD }
+
+              private lateinit var c: Palette
+              private lateinit var url: EditText
+              private lateinit var go: Button
+              private lateinit var bar: ProgressBar
+              private lateinit var status: TextView
+              private lateinit var openBtn: Button
+              private lateinit var tabDownload: TextView
+              private lateinit var tabConvert: TextView
+              private lateinit var downloadPane: LinearLayout
+              private lateinit var convertPane: LinearLayout
+              private lateinit var pick: Button
+              private lateinit var convert: Button
+              private lateinit var downloadChips: Chips
+              private lateinit var convertChips: Chips
+              @Volatile private var ready = false
+              private var picked: Uri? = null
+              private var pickedName = ""
+              private var lastUri: Uri? = null
+              private var lastMime = "*/*"
+
+              private val heights = listOf(1080, 720, 480)
+              private val outFormats = listOf("MP3", "M4A", "WAV", "FLAC", "MP4", "WebM")
+
+              // ---------- Small UI helpers ----------
+
+              private fun p(hex: String) = Color.parseColor(hex)
+
+              private fun dp(v: Int) =
+                  TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+              private fun lp(top: Int = 14) = LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+              ).apply { topMargin = dp(top) }
+
+              private fun shape(fill: Int, radiusDp: Int, stroke: Int? = null) = GradientDrawable().apply {
+                  setColor(fill)
+                  cornerRadius = dp(radiusDp).toFloat()
+                  if (stroke != null) setStroke(dp(1), stroke)
+              }
+
+              private fun ripple(base: GradientDrawable, radiusDp: Int) = RippleDrawable(
+                  ColorStateList.valueOf(0x33808080), base, shape(Color.WHITE, radiusDp)
+              )
+
+              private fun medium() = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+
+              private fun text(t: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+                  text = t
+                  textSize = size
+                  setTextColor(color)
+                  if (bold) typeface = medium()
+              }
+
+              private fun button(t: String, primary: Boolean, onClick: () -> Unit) = Button(this).apply {
+                  text = t
+                  isAllCaps = false
+                  stateListAnimator = null
+                  textSize = 16f
+                  typeface = medium()
+                  minWidth = 0
+                  minimumWidth = 0
+                  minHeight = dp(52)
+                  minimumHeight = dp(52)
+                  setPadding(dp(18), 0, dp(18), 0)
+                  setTextColor(if (primary) c.onAccent else c.accent)
+                  background = ripple(
+                      if (primary) shape(c.accent, 14) else shape(Color.TRANSPARENT, 14, c.line), 14
+                  )
+                  setOnClickListener { onClick() }
+              }
+
+              private fun View.enable(on: Boolean) {
+                  isEnabled = on
+                  alpha = if (on) 1f else 0.5f
+              }
+
+              private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+              private fun ui(msg: String, tone: Tone = Tone.NEUTRAL) = runOnUiThread {
+                  status.text = msg
+                  status.setTextColor(
+                      when (tone) { Tone.OK -> c.accent; Tone.BAD -> c.bad; else -> c.muted }
+                  )
+                  if (tone != Tone.OK) openBtn.visibility = View.GONE
+              }
+
+              // Row of selectable chips (replaces dropdowns).
+              private inner class Chips(items: List<String>, perRow: Int, first: Int) {
+                  val view = column()
+                  var selected = first
+                  private val chips = mutableListOf<TextView>()
+
+                  init {
+                      items.chunked(perRow).forEachIndexed { r, rowItems ->
+                          val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                          rowItems.forEachIndexed { k, name ->
+                              val index = r * perRow + k
+                              val chip = TextView(this@MainActivity).apply {
+                                  text = name
+                                  gravity = Gravity.CENTER
+                                  textSize = 15f
+                                  typeface = medium()
+                                  setOnClickListener { selected = index; paint() }
+                              }
+                              chips.add(chip)
+                              row.addView(chip, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                                  setMargins(dp(3), dp(3), dp(3), dp(3))
+                              })
+                          }
+                          repeat(perRow - rowItems.size) {
+                              row.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, dp(44), 1f))
+                          }
+                          view.addView(row)
+                      }
+                      paint()
+                  }
+
+                  fun paint() {
+                      chips.forEachIndexed { i, t ->
+                          val on = i == selected
+                          t.setTextColor(if (on) c.onAccent else c.ink)
+                          t.background = if (on) shape(c.accent, 12) else shape(Color.TRANSPARENT, 12, c.line)
+                      }
+                  }
+              }
+
+              // ---------- Screen ----------
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                      Configuration.UI_MODE_NIGHT_YES
+                  c = if (dark) Palette(
+                      p("#0F1715"), p("#17221F"), p("#E6EFEB"), p("#8DA29B"), p("#2A3A35"),
+                      p("#4FD1B0"), p("#06231C"), p("#FF8A78"), p("#0A1110")
+                  ) else Palette(
+                      p("#EFF3F1"), p("#FFFFFF"), p("#11201C"), p("#5E706A"), p("#D3DDD9"),
+                      p("#0E7C66"), p("#FFFFFF"), p("#B3402F"), p("#DDE6E2")
+                  )
+                  window.statusBarColor = c.bg
+                  window.navigationBarColor = c.bg
+                  if (!dark) {
+                      window.decorView.systemUiVisibility =
+                          View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                  }
+
+                  val root = column().apply { setPadding(dp(20), dp(28), dp(20), dp(28)) }
+
+                  // Header
+                  root.addView(text("Pullbox", 34f, c.ink, true))
+                  root.addView(text("Download links. Convert files.", 15f, c.muted), lp(2))
+
+                  // Segmented control
+                  val seg = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = shape(c.track, 16)
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                  }
+                  fun tab(label: String, convertTab: Boolean) = TextView(this).apply {
+                      text = label
+                      gravity = Gravity.CENTER
+                      textSize = 16f
+                      typeface = medium()
+                      setOnClickListener { showTab(convertTab) }
+                  }
+                  tabDownload = tab("Download", false)
+                  tabConvert = tab("Convert", true)
+                  seg.addView(tabDownload, LinearLayout.LayoutParams(0, dp(44), 1f))
+                  seg.addView(tabConvert, LinearLayout.LayoutParams(0, dp(44), 1f))
+                  root.addView(seg, lp(22))
+
+                  // Main panel
+                  val card = column().apply {
+                      background = shape(c.surface, 22, c.line)
+                      setPadding(dp(18), dp(18), dp(18), dp(18))
+                  }
+
+                  downloadPane = column()
+                  downloadPane.addView(text("Link", 13f, c.muted, true))
+                  url = EditText(this).apply {
+                      hint = "https://"
+                      setHintTextColor(c.muted)
+                      setTextColor(c.ink)
+                      textSize = 16f
+                      inputType = InputType.TYPE_TEXT_VARIATION_URI
+                      setSingleLine()
+                      background = shape(Color.TRANSPARENT, 14, c.line)
+                      setPadding(dp(14), 0, dp(14), 0)
+                  }
+                  val linkRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  linkRow.addView(url, LinearLayout.LayoutParams(0, dp(52), 1f))
+                  linkRow.addView(button("Paste", false) { pasteClip() },
+                      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(52)).apply { leftMargin = dp(8) })
+                  downloadPane.addView(linkRow, lp(6))
+                  downloadPane.addView(text("Format", 13f, c.muted, true), lp(18))
+                  downloadChips = Chips(listOf("1080p", "720p", "480p", "MP3"), 4, 1)
+                  downloadPane.addView(downloadChips.view, lp(4))
+                  go = button("Download", true) { start() }
+                  downloadPane.addView(go, lp(20))
+                  downloadPane.addView(button("Update yt-dlp", false) { updateEngine() }, lp(10))
+                  card.addView(downloadPane)
+
+                  convertPane = column()
+                  convertPane.addView(text("File", 13f, c.muted, true))
+                  pick = button("Choose a file", false) { pickFile() }
+                  pick.maxLines = 1
+                  pick.ellipsize = TextUtils.TruncateAt.MIDDLE
+                  convertPane.addView(pick, lp(6))
+                  convertPane.addView(text("Convert to", 13f, c.muted, true), lp(18))
+                  convertChips = Chips(outFormats, 3, 0)
+                  convertPane.addView(convertChips.view, lp(4))
+                  convert = button("Convert", true) { convertFile() }
+                  convertPane.addView(convert, lp(20))
+                  card.addView(convertPane)
+                  root.addView(card, lp(16))
+
+                  // Progress and status
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      progressDrawable = LayerDrawable(
+                          arrayOf(shape(c.track, 4), ClipDrawable(shape(c.accent, 4), Gravity.START, ClipDrawable.HORIZONTAL))
+                      ).also {
+                          it.setId(0, android.R.id.background)
+                          it.setId(1, android.R.id.progress)
+                      }
+                      indeterminateTintList = ColorStateList.valueOf(c.accent)
+                  }
+                  root.addView(bar, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(24) })
+                  status = text("Starting engine...", 15f, c.muted)
+                  root.addView(status, lp(12))
+                  openBtn = button("Open file", false) { openLast() }
+                  openBtn.visibility = View.GONE
+                  root.addView(openBtn, lp(12))
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(c.bg)
+                      isFillViewport = true
+                      addView(root)
+                  })
+                  showTab(false)
+                  fillFromIntent(intent)
+
+                  thread {
+                      try {
+                          YoutubeDL.getInstance().init(application)
+                          FFmpeg.getInstance().init(application)
+                          ready = true
+                          ui("Ready.")
+                      } catch (e: Exception) {
+                          ui("Engine failed to start: ${e.message}", Tone.BAD)
+                      }
+                  }
+              }
+
+              private fun showTab(convertTab: Boolean) {
+                  downloadPane.visibility = if (convertTab) View.GONE else View.VISIBLE
+        
