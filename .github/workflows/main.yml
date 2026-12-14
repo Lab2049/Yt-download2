@@ -48,8 +48,8 @@ jobs:
                   applicationId = "com.pullbox.app"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 4
-                  versionName = "1.3"
+                  versionCode = 5
+                  versionName = "1.4"
                   ndk {
                       abiFilters.add("arm64-v8a")
                   }
@@ -192,7 +192,11 @@ jobs:
               private lateinit var convert: Button
               private lateinit var downloadChips: Chips
               private lateinit var convertChips: Chips
+              private data class QueueItem(val url: String, val choice: Int)
+
               @Volatile private var ready = false
+              @Volatile private var downloading = false
+              private val queue = ArrayDeque<QueueItem>()
               private var picked: Uri? = null
               private var pickedName = ""
               private var lastUri: Uri? = null
@@ -356,22 +360,26 @@ jobs:
                   }
 
                   downloadPane = column()
-                  downloadPane.addView(text("Link", 13f, c.muted, true))
+                  downloadPane.addView(text("Links (one per line)", 13f, c.muted, true))
                   url = EditText(this).apply {
-                      hint = "https://"
+                      hint = "https://..."
                       setHintTextColor(c.muted)
                       setTextColor(c.ink)
-                      textSize = 16f
-                      inputType = InputType.TYPE_TEXT_VARIATION_URI
-                      setSingleLine()
+                      textSize = 15f
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_VARIATION_URI
+                      minLines = 2
+                      maxLines = 5
+                      gravity = Gravity.TOP or Gravity.START
                       background = shape(Color.TRANSPARENT, 14, c.line)
-                      setPadding(dp(14), 0, dp(14), 0)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
                   }
-                  val linkRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  linkRow.addView(url, LinearLayout.LayoutParams(0, dp(52), 1f))
-                  linkRow.addView(button("Paste", false) { pasteClip() },
-                      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(52)).apply { leftMargin = dp(8) })
-                  downloadPane.addView(linkRow, lp(6))
+                  downloadPane.addView(url, lp(6))
+                  val linkActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  linkActions.addView(button("Paste", false) { pasteClip() },
+                      LinearLayout.LayoutParams(0, dp(48), 1f))
+                  linkActions.addView(button("Clear", false) { url.setText("") },
+                      LinearLayout.LayoutParams(0, dp(48), 1f).apply { leftMargin = dp(8) })
+                  downloadPane.addView(linkActions, lp(8))
                   downloadPane.addView(text("Format", 13f, c.muted, true), lp(18))
                   downloadChips = Chips(listOf("Best", "4K", "1440p", "1080p", "720p", "480p", "MP3", "FLAC"), 4, 3)
                   downloadPane.addView(downloadChips.view, lp(4))
@@ -422,7 +430,7 @@ jobs:
                   fillFromIntent(intent)
 
                   thread {
-                                        try {
+                      try {
                           YoutubeDL.getInstance().init(application)
                           FFmpeg.getInstance().init(application)
                           ready = true
@@ -449,11 +457,28 @@ jobs:
                   fillFromIntent(intent)
               }
 
+              private fun extractLinks(raw: String): List<String> =
+                  Regex("https?://\\S+").findAll(raw).map { it.value }.distinct().toList()
+
+              private fun appendLinks(newLinks: List<String>): Int {
+                  val existing = extractLinks(url.text.toString())
+                  val added = newLinks.filterNot { it in existing }
+                  if (added.isNotEmpty()) {
+                      val combined = (existing + added).joinToString("\n")
+                      url.setText(combined)
+                      url.setSelection(combined.length)
+                  }
+                  return added.size
+              }
+
               private fun fillFromIntent(i: Intent?) {
                   if (i?.action == Intent.ACTION_SEND) {
                       val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
-                      Regex("https?://\\S+").find(t)?.let { url.setText(it.value) }
-                      showTab(false)
+                      val links = extractLinks(t)
+                      if (links.isNotEmpty()) {
+                          appendLinks(links)
+                          showTab(false)
+                      }
                   }
               }
 
@@ -461,8 +486,18 @@ jobs:
                   val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                   val clip = cm.primaryClip
                   val t = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this).toString() else ""
-                  val link = Regex("https?://\\S+").find(t)?.value
-                  if (link != null) url.setText(link) else ui("No link found in the clipboard.", Tone.BAD)
+                  val links = extractLinks(t)
+                  if (links.isEmpty()) {
+                      ui("No link found in the clipboard.", Tone.BAD)
+                      return
+                  }
+                  val added = appendLinks(links)
+                  if (added > 0) {
+                      val total = extractLinks(url.text.toString()).size
+                      ui("Added $added link${if (added == 1) "" else "s"} ($total ready).")
+                  } else {
+                      ui("Link already in the list.")
+                  }
               }
 
               // ---------- Saving ----------
@@ -518,65 +553,123 @@ jobs:
               }
 
               private fun start() {
-                  val link = Regex("https?://\\S+").find(url.text.toString())?.value
-                  if (link == null) { ui("Paste a link that starts with http or https.", Tone.BAD); return }
+                  val links = extractLinks(url.text.toString())
+                  if (links.isEmpty()) { ui("Paste one or more links that start with http or https.", Tone.BAD); return }
                   if (!ready) { ui("Engine is still starting. Wait a moment."); return }
                   val choice = downloadChips.selected
-                  go.enable(false)
+                  var queuedCount = 0
+                  var alreadyRunning = false
+                  synchronized(queue) {
+                      links.forEach { queue.addLast(QueueItem(it, choice)) }
+                      queuedCount = queue.size
+                      alreadyRunning = downloading
+                      if (!downloading) downloading = true
+                  }
+                  url.setText("")
+                  go.text = "Add to Queue"
+                  if (alreadyRunning) {
+                      ui("Queued ${links.size} more ($queuedCount waiting).")
+                      return
+                  }
                   bar.isIndeterminate = false
                   bar.progress = 0
-                  ui("Starting...")
-                  val id = UUID.randomUUID().toString()
-                  val dir = File(getExternalFilesDir(null), "tmp/$id").apply { mkdirs() }
+                  ui("Starting queue ($queuedCount)...")
+                  processQueue()
+              }
 
+              private fun processQueue() {
                   thread {
-                      try {
-                          val req = YoutubeDLRequest(link)
-                          req.addOption("--no-playlist")
-                          req.addOption("-o", "${dir.absolutePath}/%(title).80B [%(id)s].%(ext)s")
-                          when (choice) {
-                              6 -> {
-                                  req.addOption("-f", "bestaudio/best")
-                                  req.addOption("-x")
-                                  req.addOption("--audio-format", "mp3")
-                                  req.addOption("--audio-quality", "320K")
+                      var saved = 0
+                      var failed = 0
+                      var lastSavedName = ""
+                      var lastErr = ""
+
+                      while (true) {
+                          val item = synchronized(queue) {
+                              if (queue.isEmpty()) {
+                                  downloading = false
+                                  null
+                              } else {
+                                  queue.removeFirst()
                               }
-                              7 -> {
-                                  req.addOption("-f", "bestaudio/best")
-                                  req.addOption("-x")
-                                  req.addOption("--audio-format", "flac")
+                          } ?: break
+
+                          val remaining = synchronized(queue) { queue.size }
+                          val idx = saved + failed + 1
+                          val total = idx + remaining
+                          val prefix = if (total > 1) "[$idx/$total] " else ""
+
+                          val id = UUID.randomUUID().toString()
+                          val dir = File(getExternalFilesDir(null), "tmp/$id").apply { mkdirs() }
+                          runOnUiThread { bar.progress = 0 }
+                          ui("${prefix}Preparing...")
+
+                          try {
+                              val req = YoutubeDLRequest(item.url)
+                              req.addOption("--no-playlist")
+                              req.addOption("-o", "${dir.absolutePath}/%(title).80B [%(id)s].%(ext)s")
+                              when (item.choice) {
+                                  6 -> {
+                                      req.addOption("-f", "bestaudio/best")
+                                      req.addOption("-x")
+                                      req.addOption("--audio-format", "mp3")
+                                      req.addOption("--audio-quality", "320K")
+                                  }
+                                  7 -> {
+                                      req.addOption("-f", "bestaudio/best")
+                                      req.addOption("-x")
+                                      req.addOption("--audio-format", "flac")
+                                  }
+                                  0 -> {
+                                      req.addOption("-f", "bv*+ba/b")
+                                      req.addOption("--merge-output-format", "mp4")
+                                  }
+                                  else -> {
+                                      val h = heights[item.choice]
+                                      req.addOption(
+                                          "-f",
+                                          "bv*[height<=$h][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height<=$h]+ba/b[height<=$h]/b"
+                                      )
+                                      req.addOption("--merge-output-format", "mp4")
+                                  }
                               }
-                              0 -> {
-                                  req.addOption("-f", "bv*+ba/b")
-                                  req.addOption("--merge-output-format", "mp4")
+                              YoutubeDL.getInstance().execute(req, id) { pr, _, _ ->
+                                  val pct = pr.toInt().coerceIn(0, 100)
+                                  runOnUiThread { bar.progress = pct }
+                                  val leftNow = synchronized(queue) { queue.size }
+                                  val totalNow = idx + leftNow
+                                  val pfx = if (totalNow > 1) "[$idx/$totalNow] " else ""
+                                  ui("${pfx}Downloading $pct%")
                               }
-                              else -> {
-                                  val h = heights[choice]
-                                  req.addOption(
-                                      "-f",
-                                      "bv*[height<=$h][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height<=$h]+ba/b[height<=$h]/b"
-                                  )
-                                  req.addOption("--merge-output-format", "mp4")
-                              }
+                              val f = dir.listFiles()
+                                  ?.filter { it.isFile && !it.name.endsWith(".part") }
+                                  ?.maxByOrNull { it.length() }
+                                  ?: throw Exception("Nothing was saved.")
+                              ui("${prefix}Saving to Downloads...")
+                              lastSavedName = saveToDownloads(f)
+                              saved++
+                              runOnUiThread { bar.progress = 100 }
+                          } catch (e: Exception) {
+                              failed++
+                              lastErr = e.message?.take(200) ?: "Unknown error"
+                              ui("${prefix}Failed: $lastErr", Tone.BAD)
+                          } finally {
+                              dir.deleteRecursively()
                           }
-                          YoutubeDL.getInstance().execute(req, id) { pr, _, _ ->
-                              val pct = pr.toInt().coerceIn(0, 100)
-                              runOnUiThread { bar.progress = pct }
-                              ui("Downloading $pct%")
+                      }
+
+                      runOnUiThread { go.text = "Download" }
+                      when {
+                          failed == 0 && saved == 1 -> savedOk(lastSavedName)
+                          failed == 0 && saved > 1 -> {
+                              ui("Saved $saved files to Downloads/Pullbox.", Tone.OK)
+                              runOnUiThread { openBtn.visibility = View.VISIBLE }
                           }
-                          val f = dir.listFiles()
-                              ?.filter { it.isFile && !it.name.endsWith(".part") }
-                              ?.maxByOrNull { it.length() }
-                              ?: throw Exception("Nothing was saved.")
-                          ui("Saving to Downloads...")
-                          val name = saveToDownloads(f)
-                          runOnUiThread { bar.progress = 100 }
-                          savedOk(name)
-                      } catch (e: Exception) {
-                          ui("Failed: ${e.message?.take(300)}", Tone.BAD)
-                      } finally {
-                          dir.deleteRecursively()
-                          runOnUiThread { go.enable(true) }
+                          saved > 0 -> {
+                              ui("Done: $saved saved, $failed failed. $lastErr", Tone.BAD)
+                              runOnUiThread { openBtn.visibility = View.VISIBLE }
+                          }
+                          else -> ui("Failed: $lastErr", Tone.BAD)
                       }
                   }
               }
