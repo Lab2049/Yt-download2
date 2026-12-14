@@ -48,8 +48,8 @@ jobs:
                   applicationId = "com.pullbox.app"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "1.4"
+                  versionCode = 6
+                  versionName = "1.5"
                   ndk {
                       abiFilters.add("arm64-v8a")
                   }
@@ -192,11 +192,25 @@ jobs:
               private lateinit var convert: Button
               private lateinit var downloadChips: Chips
               private lateinit var convertChips: Chips
-              private data class QueueItem(val url: String, val choice: Int)
+              private class QueueItem(val url: String, val choice: Int) {
+                  val id: String = UUID.randomUUID().toString()
+                  @Volatile var cancelled = false
+                  @Volatile var running = false
+                  @Volatile var done = false
+                  var savedUri: Uri? = null
+                  var savedMime: String = "*/*"
+                  lateinit var rowView: LinearLayout
+                  lateinit var bar: ProgressBar
+                  lateinit var stateText: TextView
+                  lateinit var actionBtn: Button
+              }
 
               @Volatile private var ready = false
               @Volatile private var downloading = false
               private val queue = ArrayDeque<QueueItem>()
+              private val allItems = mutableListOf<QueueItem>()
+              private lateinit var queueList: LinearLayout
+              private lateinit var clearDoneBtn: Button
               private var picked: Uri? = null
               private var pickedName = ""
               private var lastUri: Uri? = null
@@ -402,7 +416,15 @@ jobs:
                   card.addView(convertPane)
                   root.addView(card, lp(16))
 
-                  // Progress and status
+                  // Download queue items (each with its own progress bar and cancel button)
+                  queueList = column()
+                  root.addView(queueList, lp(12))
+                  clearDoneBtn = button("Clear finished", false) { clearFinished() }.apply {
+                      visibility = View.GONE
+                  }
+                  root.addView(clearDoneBtn, lp(8))
+
+                  // Progress and status (Convert / overall)
                   bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                       max = 100
                       progressDrawable = LayerDrawable(
@@ -440,7 +462,6 @@ jobs:
                       }
                   }
               }
-
               private fun showTab(convertTab: Boolean) {
                   downloadPane.visibility = if (convertTab) View.GONE else View.VISIBLE
                   convertPane.visibility = if (convertTab) View.VISIBLE else View.GONE
@@ -502,7 +523,22 @@ jobs:
 
               // ---------- Saving ----------
 
-              private fun saveToDownloads(f: File): String {
+              private fun makeBar(heightDp: Int = 6) =
+                  ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      progressDrawable = LayerDrawable(
+                          arrayOf(shape(c.track, 4), ClipDrawable(shape(c.accent, 4), Gravity.START, ClipDrawable.HORIZONTAL))
+                      ).also {
+                          it.setId(0, android.R.id.background)
+                          it.setId(1, android.R.id.progress)
+                      }
+                      indeterminateTintList = ColorStateList.valueOf(c.accent)
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp)
+                      ).apply { topMargin = dp(10) }
+                  }
+
+              private fun saveFileToDownloads(f: File): Pair<Uri, String> {
                   val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
                       ?: "application/octet-stream"
                   val values = ContentValues().apply {
@@ -517,6 +553,11 @@ jobs:
                   }
                   lastUri = uri
                   lastMime = mime
+                  return Pair(uri, mime)
+              }
+
+              private fun saveToDownloads(f: File): String {
+                  saveFileToDownloads(f)
                   return f.name
               }
 
@@ -525,16 +566,20 @@ jobs:
                   runOnUiThread { openBtn.visibility = View.VISIBLE }
               }
 
-              private fun openLast() {
-                  val u = lastUri ?: return
+              private fun openUri(u: Uri, mime: String) {
                   try {
                       startActivity(
-                          Intent(Intent.ACTION_VIEW).setDataAndType(u, lastMime)
+                          Intent(Intent.ACTION_VIEW).setDataAndType(u, mime)
                               .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                       )
                   } catch (e: ActivityNotFoundException) {
                       ui("No app can open this file. It is in Downloads/Pullbox.", Tone.BAD)
                   }
+              }
+
+              private fun openLast() {
+                  val u = lastUri ?: return
+                  openUri(u, lastMime)
               }
 
               // ---------- Download ----------
@@ -552,15 +597,97 @@ jobs:
                   }
               }
 
+              private fun createQueueRow(item: QueueItem) {
+                  val card = column().apply {
+                      background = shape(c.surface, 16, c.line)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                  }
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val title = text(item.url, 14f, c.ink, true).apply {
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.MIDDLE
+                  }
+                  val btn = button("Cancel", false) { onQueueAction(item) }.apply {
+                      textSize = 13f
+                      minHeight = dp(36)
+                      minimumHeight = dp(36)
+                      setPadding(dp(12), 0, dp(12), 0)
+                  }
+                  top.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                      rightMargin = dp(10)
+                  })
+                  top.addView(btn, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
+                  card.addView(top)
+
+                  val itemBar = makeBar(6)
+                  card.addView(itemBar)
+
+                  val st = text("Waiting in queue...", 13f, c.muted)
+                  card.addView(st, lp(6))
+
+                  item.rowView = card
+                  item.bar = itemBar
+                  item.stateText = st
+                  item.actionBtn = btn
+                  allItems.add(item)
+                  queueList.addView(card, lp(8))
+              }
+
+              private fun onQueueAction(item: QueueItem) {
+                  val u = item.savedUri
+                  if (u != null) {
+                      openUri(u, item.savedMime)
+                      return
+                  }
+                  if (item.done || item.cancelled) return
+                  item.cancelled = true
+                  item.actionBtn.enable(false)
+                  if (item.running) {
+                      item.stateText.text = "Cancelling..."
+                      thread {
+                          try {
+                              YoutubeDL.getInstance().destroyProcessById(item.id)
+                          } catch (_: Exception) {}
+                      }
+                  } else {
+                      synchronized(queue) { queue.remove(item) }
+                      item.done = true
+                      item.stateText.text = "Cancelled"
+                      item.stateText.setTextColor(c.muted)
+                      item.actionBtn.visibility = View.GONE
+                      refreshClearButton()
+                  }
+              }
+
+              private fun refreshClearButton() = runOnUiThread {
+                  clearDoneBtn.visibility = if (allItems.any { it.done }) View.VISIBLE else View.GONE
+              }
+
+              private fun clearFinished() {
+                  val finished = allItems.filter { it.done }
+                  finished.forEach {
+                      queueList.removeView(it.rowView)
+                      allItems.remove(it)
+                  }
+                  refreshClearButton()
+              }
+
               private fun start() {
                   val links = extractLinks(url.text.toString())
                   if (links.isEmpty()) { ui("Paste one or more links that start with http or https.", Tone.BAD); return }
                   if (!ready) { ui("Engine is still starting. Wait a moment."); return }
                   val choice = downloadChips.selected
+                  val newItems = links.map { QueueItem(it, choice) }
+                  newItems.forEach { createQueueRow(it) }
+
                   var queuedCount = 0
                   var alreadyRunning = false
                   synchronized(queue) {
-                      links.forEach { queue.addLast(QueueItem(it, choice)) }
+                      newItems.forEach { queue.addLast(it) }
                       queuedCount = queue.size
                       alreadyRunning = downloading
                       if (!downloading) downloading = true
@@ -568,12 +695,12 @@ jobs:
                   url.setText("")
                   go.text = "Add to Queue"
                   if (alreadyRunning) {
-                      ui("Queued ${links.size} more ($queuedCount waiting).")
+                      ui("Queued ${newItems.size} more ($queuedCount waiting).")
                       return
                   }
                   bar.isIndeterminate = false
                   bar.progress = 0
-                  ui("Starting queue ($queuedCount)...")
+                  ui("Downloading queue...")
                   processQueue()
               }
 
@@ -581,11 +708,15 @@ jobs:
                   thread {
                       var saved = 0
                       var failed = 0
+                      var cancelled = 0
                       var lastSavedName = ""
                       var lastErr = ""
 
                       while (true) {
                           val item = synchronized(queue) {
+                              while (queue.isNotEmpty() && queue.first().cancelled) {
+                                  queue.removeFirst()
+                              }
                               if (queue.isEmpty()) {
                                   downloading = false
                                   null
@@ -594,15 +725,19 @@ jobs:
                               }
                           } ?: break
 
-                          val remaining = synchronized(queue) { queue.size }
-                          val idx = saved + failed + 1
-                          val total = idx + remaining
-                          val prefix = if (total > 1) "[$idx/$total] " else ""
+                          if (item.cancelled) {
+                              item.done = true
+                              cancelled++
+                              continue
+                          }
 
-                          val id = UUID.randomUUID().toString()
-                          val dir = File(getExternalFilesDir(null), "tmp/$id").apply { mkdirs() }
-                          runOnUiThread { bar.progress = 0 }
-                          ui("${prefix}Preparing...")
+                          item.running = true
+                          val dir = File(getExternalFilesDir(null), "tmp/${item.id}").apply { mkdirs() }
+                          runOnUiThread {
+                              item.bar.progress = 0
+                              item.stateText.text = "Starting..."
+                              item.stateText.setTextColor(c.muted)
+                          }
 
                           try {
                               val req = YoutubeDLRequest(item.url)
@@ -633,38 +768,71 @@ jobs:
                                       req.addOption("--merge-output-format", "mp4")
                                   }
                               }
-                              YoutubeDL.getInstance().execute(req, id) { pr, _, _ ->
-                                  val pct = pr.toInt().coerceIn(0, 100)
-                                  runOnUiThread { bar.progress = pct }
-                                  val leftNow = synchronized(queue) { queue.size }
-                                  val totalNow = idx + leftNow
-                                  val pfx = if (totalNow > 1) "[$idx/$totalNow] " else ""
-                                  ui("${pfx}Downloading $pct%")
+                              YoutubeDL.getInstance().execute(req, item.id) { pr, _, _ ->
+                                  if (!item.cancelled) {
+                                      val pct = pr.toInt().coerceIn(0, 100)
+                                      runOnUiThread {
+                                          item.bar.progress = pct
+                                          item.stateText.text = "Downloading $pct%"
+                                          bar.progress = pct
+                                      }
+                                  }
                               }
+                              if (item.cancelled) throw InterruptedException("Cancelled")
+                              runOnUiThread { item.stateText.text = "Saving to Downloads..." }
                               val f = dir.listFiles()
                                   ?.filter { it.isFile && !it.name.endsWith(".part") }
                                   ?.maxByOrNull { it.length() }
                                   ?: throw Exception("Nothing was saved.")
-                              ui("${prefix}Saving to Downloads...")
-                              lastSavedName = saveToDownloads(f)
+                              val (uri, mime) = saveFileToDownloads(f)
+                              item.savedUri = uri
+                              item.savedMime = mime
+                              item.done = true
+                              lastSavedName = f.name
                               saved++
-                              runOnUiThread { bar.progress = 100 }
+                              runOnUiThread {
+                                  item.bar.progress = 100
+                                  bar.progress = 100
+                                  item.stateText.text = "Saved: ${f.name}"
+                                  item.stateText.setTextColor(c.accent)
+                                  item.actionBtn.text = "Open"
+                                  item.actionBtn.enable(true)
+                                  item.actionBtn.visibility = View.VISIBLE
+                              }
                           } catch (e: Exception) {
-                              failed++
-                              lastErr = e.message?.take(200) ?: "Unknown error"
-                              ui("${prefix}Failed: $lastErr", Tone.BAD)
+                              item.done = true
+                              if (item.cancelled) {
+                                  cancelled++
+                                  runOnUiThread {
+                                      item.stateText.text = "Cancelled"
+                                      item.stateText.setTextColor(c.muted)
+                                      item.actionBtn.visibility = View.GONE
+                                  }
+                              } else {
+                                  failed++
+                                  lastErr = e.message?.take(200) ?: "Unknown error"
+                                  runOnUiThread {
+                                      item.stateText.text = "Failed: $lastErr"
+                                      item.stateText.setTextColor(c.bad)
+                                      item.actionBtn.visibility = View.GONE
+                                  }
+                              }
                           } finally {
+                              item.running = false
                               dir.deleteRecursively()
+                              refreshClearButton()
                           }
                       }
 
                       runOnUiThread { go.text = "Download" }
                       when {
-                          failed == 0 && saved == 1 -> savedOk(lastSavedName)
-                          failed == 0 && saved > 1 -> {
-                              ui("Saved $saved files to Downloads/Pullbox.", Tone.OK)
+                          failed == 0 && cancelled == 0 && saved == 1 -> savedOk(lastSavedName)
+                          failed == 0 && saved > 0 -> {
+                              val note = if (cancelled > 0) " ($cancelled cancelled)" else ""
+                              ui("Saved $saved file${if (saved == 1) "" else "s"} to Downloads/Pullbox$note.", Tone.OK)
                               runOnUiThread { openBtn.visibility = View.VISIBLE }
                           }
+                          failed == 0 && saved == 0 -> ui("Cancelled.", Tone.NEUTRAL)
                           saved > 0 -> {
                               ui("Done: $saved saved, $failed failed. $lastErr", Tone.BAD)
                               runOnUiThread { openBtn.visibility = View.VISIBLE }
@@ -712,7 +880,7 @@ jobs:
 
                   thread {
                       try {
-                          val input = File(dir, "input")
+                           val input = File(dir, "input")
                           contentResolver.openInputStream(src)!!.use { i ->
                               input.outputStream().use { i.copyTo(it) }
                           }
