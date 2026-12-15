@@ -48,8 +48,8 @@ jobs:
                   applicationId = "com.pullbox.app"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 6
-                  versionName = "1.5"
+                  versionCode = 8
+                  versionName = "1.7"
                   ndk {
                       abiFilters.add("arm64-v8a")
                   }
@@ -166,6 +166,8 @@ jobs:
           import com.yausername.youtubedl_android.YoutubeDL
           import com.yausername.youtubedl_android.YoutubeDLRequest
           import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
           import java.util.UUID
           import kotlin.concurrent.thread
 
@@ -181,6 +183,7 @@ jobs:
               private lateinit var c: Palette
               private lateinit var url: EditText
               private lateinit var go: Button
+              private lateinit var updateBtn: Button
               private lateinit var bar: ProgressBar
               private lateinit var status: TextView
               private lateinit var openBtn: Button
@@ -399,7 +402,8 @@ jobs:
                   downloadPane.addView(downloadChips.view, lp(4))
                   go = button("Download", true) { start() }
                   downloadPane.addView(go, lp(20))
-                  downloadPane.addView(button("Update yt-dlp", false) { updateEngine() }, lp(10))
+                  updateBtn = button("Update yt-dlp", false) { updateEngine() }
+                  downloadPane.addView(updateBtn, lp(10))
                   card.addView(downloadPane)
 
                   convertPane = column()
@@ -462,6 +466,7 @@ jobs:
                       }
                   }
               }
+
               private fun showTab(convertTab: Boolean) {
                   downloadPane.visibility = if (convertTab) View.GONE else View.VISIBLE
                   convertPane.visibility = if (convertTab) View.VISIBLE else View.GONE
@@ -584,15 +589,83 @@ jobs:
 
               // ---------- Download ----------
 
+              private fun directUpdateYtDlp(): String {
+                  val base = File(noBackupFilesDir, "youtubedl-android")
+                  val target = base.walkTopDown().firstOrNull {
+                      it.isFile && (it.name == "yt-dlp" || it.name == "youtube-dl")
+                  } ?: throw Exception("yt-dlp binary not found on device.")
+
+                  var conn: HttpURLConnection
+                  var link = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+                  var hops = 0
+                  while (true) {
+                      conn = (URL(link).openConnection() as HttpURLConnection).apply {
+                          instanceFollowRedirects = false
+                          connectTimeout = 15000
+                          readTimeout = 60000
+                          setRequestProperty("User-Agent", "Pullbox")
+                      }
+                      val code = conn.responseCode
+                      if (code in 300..399 && hops < 6) {
+                          link = conn.getHeaderField("Location") ?: break
+                          conn.disconnect()
+                          hops++
+                      } else {
+                          break
+                      }
+                  }
+                  if (conn.responseCode !in 200..299) {
+                      val code = conn.responseCode
+                      conn.disconnect()
+                      throw Exception("HTTP $code")
+                  }
+                  val tmp = File(cacheDir, "yt-dlp.tmp")
+                  conn.inputStream.use { input ->
+                      tmp.outputStream().use { out -> input.copyTo(out) }
+                  }
+                  conn.disconnect()
+                  if (tmp.length() < 500_000L) {
+                      tmp.delete()
+                      throw Exception("Downloaded file too small.")
+                  }
+                  tmp.copyTo(target, overwrite = true)
+                  tmp.delete()
+                  target.setExecutable(true)
+                  return "Updated via direct download"
+              }
+
               private fun updateEngine() {
                   if (!ready) { ui("Engine is still starting."); return }
+                  updateBtn.enable(false)
+                  bar.isIndeterminate = true
                   ui("Updating yt-dlp...")
                   thread {
                       try {
-                          val r = YoutubeDL.getInstance().updateYoutubeDL(application)
-                          ui("yt-dlp update: $r", Tone.OK)
+                          val msg = try {
+                              val r = YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.STABLE)
+                              "yt-dlp update: $r"
+                          } catch (_: Exception) {
+                              try {
+                                  ui("Trying nightly yt-dlp...")
+                                  val r = YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
+                                  "yt-dlp update: $r"
+                              } catch (_: Exception) {
+                                  ui("Trying direct GitHub download...")
+                                  directUpdateYtDlp()
+                              }
+                          }
+                          ui(msg, Tone.OK)
                       } catch (e: Exception) {
-                          ui("Update failed: ${e.message?.take(200)}", Tone.BAD)
+                          val detail = listOfNotNull(e.message, e.cause?.message, e.cause?.cause?.message)
+                              .distinct()
+                              .joinToString(" — ")
+                              .take(250)
+                          ui("Update failed: $detail", Tone.BAD)
+                      } finally {
+                          runOnUiThread {
+                              bar.isIndeterminate = false
+                              updateBtn.enable(true)
+                          }
                       }
                   }
               }
@@ -880,7 +953,7 @@ jobs:
 
                   thread {
                       try {
-                           val input = File(dir, "input")
+                          val input = File(dir, "input")
                           contentResolver.openInputStream(src)!!.use { i ->
                               input.outputStream().use { i.copyTo(it) }
                           }
@@ -948,4 +1021,3 @@ jobs:
         run: |
           cp app/build/outputs/apk/debug/app-debug.apk Pullbox.apk
           gh release create "apk-${{ github.run_number }}" Pullbox.apk --repo "${{ github.repository }}" --title "Pullbox APK ${{ github.run_number }}" --notes "Install Pullbox.apk on Android 10 or newer."
-          
