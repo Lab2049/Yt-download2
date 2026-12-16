@@ -1,0 +1,1188 @@
+# Builds the Pullbox Android app (APK) in the cloud. Run it from the Actions tab.
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write the app files
+        run: |
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "PullboxApp"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.13.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.pullbox.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.pullbox.app"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 11
+                  versionName = "2.0"
+                  ndk {
+                      abiFilters.add("arm64-v8a")
+                  }
+              }
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                      storeType = "jks"
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+
+          dependencies {
+              implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+              implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:label="Pullbox"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.DayNight">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                      <intent-filter>
+                          <action android:name="android.intent.action.SEND" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <data android:mimeType="text/plain" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_bg">#0E7C66</color>
+          </resources>
+          EOF_FILE
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M50,30h8v22h10L54,68L40,52h10z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M36,74h36v6H36z" />
+          </vector>
+          EOF_FILE
+          mkdir -p app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/pullbox/app
+          cat > app/src/main/java/com/pullbox/app/MainActivity.kt <<'EOF_FILE'
+          package com.pullbox.app
+
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.res.ColorStateList
+          import android.content.res.Configuration
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ClipDrawable
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.LayerDrawable
+          import android.graphics.drawable.RippleDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.provider.OpenableColumns
+          import android.text.InputType
+          import android.text.TextUtils
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.View
+          import android.webkit.MimeTypeMap
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import com.yausername.ffmpeg.FFmpeg
+          import com.yausername.youtubedl_android.YoutubeDL
+          import com.yausername.youtubedl_android.YoutubeDLRequest
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+          import org.json.JSONObject
+          import java.util.UUID
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+
+              private class Palette(
+                  val bg: Int, val surface: Int, val ink: Int, val muted: Int, val line: Int,
+                  val accent: Int, val onAccent: Int, val bad: Int, val track: Int
+              )
+
+              private enum class Tone { NEUTRAL, OK, BAD }
+
+              private lateinit var c: Palette
+              private lateinit var url: EditText
+              private lateinit var go: Button
+              private lateinit var updateBtn: Button
+              private lateinit var bar: ProgressBar
+              private lateinit var status: TextView
+              private lateinit var openBtn: Button
+              private lateinit var tabDownload: TextView
+              private lateinit var tabTiktok: TextView
+              private lateinit var tabConvert: TextView
+              private lateinit var downloadPane: LinearLayout
+              private lateinit var tiktokPane: LinearLayout
+              private lateinit var convertPane: LinearLayout
+              private lateinit var ttUrl: EditText
+              private lateinit var ttGo: Button
+              private lateinit var ttChips: Chips
+              private lateinit var pick: Button
+              private lateinit var convert: Button
+              private lateinit var downloadChips: Chips
+              private lateinit var convertChips: Chips
+              private class QueueItem(
+                  val url: String,
+                  val choice: Int,
+                  val isTikTokMode: Boolean = false,
+                  val ttMode: Int = 0
+              ) {
+                  val id: String = UUID.randomUUID().toString()
+                  @Volatile var cancelled = false
+                  @Volatile var running = false
+                  @Volatile var done = false
+                  var savedUri: Uri? = null
+                  var savedMime: String = "*/*"
+                  lateinit var rowView: LinearLayout
+                  lateinit var bar: ProgressBar
+                  lateinit var stateText: TextView
+                  lateinit var actionBtn: Button
+              }
+
+              @Volatile private var ready = false
+              @Volatile private var downloading = false
+              private val queue = ArrayDeque<QueueItem>()
+              private val allItems = mutableListOf<QueueItem>()
+              private lateinit var queueList: LinearLayout
+              private lateinit var clearDoneBtn: Button
+              private var picked: Uri? = null
+              private var pickedName = ""
+              private var lastUri: Uri? = null
+              private var lastMime = "*/*"
+
+              private val heights = listOf(0, 2160, 1440, 1080, 720, 480)
+              private val outFormats = listOf("MP3", "M4A", "WAV", "FLAC", "MP4", "WebM")
+
+              // ---------- Small UI helpers ----------
+
+              private fun p(hex: String) = Color.parseColor(hex)
+
+              private fun dp(v: Int) =
+                  TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+
+              private fun lp(top: Int = 14) = LinearLayout.LayoutParams(
+                  LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+              ).apply { topMargin = dp(top) }
+
+              private fun shape(fill: Int, radiusDp: Int, stroke: Int? = null) = GradientDrawable().apply {
+                  setColor(fill)
+                  cornerRadius = dp(radiusDp).toFloat()
+                  if (stroke != null) setStroke(dp(1), stroke)
+              }
+
+              private fun ripple(base: GradientDrawable, radiusDp: Int) = RippleDrawable(
+                  ColorStateList.valueOf(0x33808080), base, shape(Color.WHITE, radiusDp)
+              )
+
+              private fun medium() = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+
+              private fun text(t: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
+                  text = t
+                  textSize = size
+                  setTextColor(color)
+                  if (bold) typeface = medium()
+              }
+
+              private fun button(t: String, primary: Boolean, onClick: () -> Unit) = Button(this).apply {
+                  text = t
+                  isAllCaps = false
+                  stateListAnimator = null
+                  textSize = 16f
+                  typeface = medium()
+                  minWidth = 0
+                  minimumWidth = 0
+                  minHeight = dp(52)
+                  minimumHeight = dp(52)
+                  setPadding(dp(18), 0, dp(18), 0)
+                  setTextColor(if (primary) c.onAccent else c.accent)
+                  background = ripple(
+                      if (primary) shape(c.accent, 14) else shape(Color.TRANSPARENT, 14, c.line), 14
+                  )
+                  setOnClickListener { onClick() }
+              }
+
+              private fun View.enable(on: Boolean) {
+                  isEnabled = on
+                  alpha = if (on) 1f else 0.5f
+              }
+
+              private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+              private fun ui(msg: String, tone: Tone = Tone.NEUTRAL) = runOnUiThread {
+                  status.text = msg
+                  status.setTextColor(
+                      when (tone) { Tone.OK -> c.accent; Tone.BAD -> c.bad; else -> c.muted }
+                  )
+                  if (tone != Tone.OK) openBtn.visibility = View.GONE
+              }
+
+              // Row of selectable chips (replaces dropdowns).
+              private inner class Chips(items: List<String>, perRow: Int, first: Int) {
+                  val view = column()
+                  var selected = first
+                  private val chips = mutableListOf<TextView>()
+
+                  init {
+                      items.chunked(perRow).forEachIndexed { r, rowItems ->
+                          val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                          rowItems.forEachIndexed { k, name ->
+                              val index = r * perRow + k
+                              val chip = TextView(this@MainActivity).apply {
+                                  text = name
+                                  gravity = Gravity.CENTER
+                                  textSize = 15f
+                                  typeface = medium()
+                                  setOnClickListener { selected = index; paint() }
+                              }
+                              chips.add(chip)
+                              row.addView(chip, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                                  setMargins(dp(3), dp(3), dp(3), dp(3))
+                              })
+                          }
+                          repeat(perRow - rowItems.size) {
+                              row.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, dp(44), 1f))
+                          }
+                          view.addView(row)
+                      }
+                      paint()
+                  }
+
+                  fun paint() {
+                      chips.forEachIndexed { i, t ->
+                          val on = i == selected
+                          t.setTextColor(if (on) c.onAccent else c.ink)
+                          t.background = if (on) shape(c.accent, 12) else shape(Color.TRANSPARENT, 12, c.line)
+                      }
+                  }
+              }
+
+              // ---------- Screen ----------
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                      Configuration.UI_MODE_NIGHT_YES
+                  c = if (dark) Palette(
+                      p("#0F1715"), p("#17221F"), p("#E6EFEB"), p("#8DA29B"), p("#2A3A35"),
+                      p("#4FD1B0"), p("#06231C"), p("#FF8A78"), p("#0A1110")
+                  ) else Palette(
+                      p("#EFF3F1"), p("#FFFFFF"), p("#11201C"), p("#5E706A"), p("#D3DDD9"),
+                      p("#0E7C66"), p("#FFFFFF"), p("#B3402F"), p("#DDE6E2")
+                  )
+                  window.statusBarColor = c.bg
+                  window.navigationBarColor = c.bg
+                  if (!dark) {
+                      window.decorView.systemUiVisibility =
+                          View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                  }
+
+                  val root = column().apply { setPadding(dp(20), dp(28), dp(20), dp(28)) }
+
+                  // Header
+                  root.addView(text("Pullbox", 34f, c.ink, true))
+                  root.addView(text("Download links. Convert files.", 15f, c.muted), lp(2))
+
+                  // Segmented control
+                  val seg = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = shape(c.track, 16)
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                  }
+                  fun tab(label: String, idx: Int) = TextView(this).apply {
+                      text = label
+                      gravity = Gravity.CENTER
+                      textSize = 15f
+                      typeface = medium()
+                      setOnClickListener { showTab(idx) }
+                  }
+                  tabDownload = tab("Download", 0)
+                  tabTiktok = tab("TikTok", 1)
+                  tabConvert = tab("Convert", 2)
+                  seg.addView(tabDownload, LinearLayout.LayoutParams(0, dp(44), 1f))
+                  seg.addView(tabTiktok, LinearLayout.LayoutParams(0, dp(44), 1f))
+                  seg.addView(tabConvert, LinearLayout.LayoutParams(0, dp(44), 1f))
+                  root.addView(seg, lp(22))
+
+                  // Main panel
+                  val card = column().apply {
+                      background = shape(c.surface, 22, c.line)
+                      setPadding(dp(18), dp(18), dp(18), dp(18))
+                  }
+
+                  downloadPane = column()
+                  downloadPane.addView(text("Links (one per line)", 13f, c.muted, true))
+                  url = EditText(this).apply {
+                      hint = "https://..."
+                      setHintTextColor(c.muted)
+                      setTextColor(c.ink)
+                      textSize = 15f
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_VARIATION_URI
+                      minLines = 2
+                      maxLines = 5
+                      gravity = Gravity.TOP or Gravity.START
+                      background = shape(Color.TRANSPARENT, 14, c.line)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                  }
+                  downloadPane.addView(url, lp(6))
+                  val linkActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  linkActions.addView(button("Paste", false) { pasteClip() },
+                      LinearLayout.LayoutParams(0, dp(48), 1f))
+                  linkActions.addView(button("Clear", false) { url.setText("") },
+                      LinearLayout.LayoutParams(0, dp(48), 1f).apply { leftMargin = dp(8) })
+                  downloadPane.addView(linkActions, lp(8))
+                  downloadPane.addView(text("Format", 13f, c.muted, true), lp(18))
+                  downloadChips = Chips(listOf("Best", "4K", "1440p", "1080p", "720p", "480p", "MP3", "FLAC"), 4, 3)
+                  downloadPane.addView(downloadChips.view, lp(4))
+                  go = button("Download", true) { start() }
+                  downloadPane.addView(go, lp(20))
+                  updateBtn = button("Update yt-dlp", false) { updateEngine() }
+                  downloadPane.addView(updateBtn, lp(10))
+                  card.addView(downloadPane)
+
+                  tiktokPane = column()
+                  tiktokPane.addView(text("TikTok links (one per line)", 13f, c.muted, true))
+                  ttUrl = EditText(this).apply {
+                      hint = "https://www.tiktok.com/..."
+                      setHintTextColor(c.muted)
+                      setTextColor(c.ink)
+                      textSize = 15f
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_VARIATION_URI
+                      minLines = 2
+                      maxLines = 5
+                      gravity = Gravity.TOP or Gravity.START
+                      background = shape(Color.TRANSPARENT, 14, c.line)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                  }
+                  tiktokPane.addView(ttUrl, lp(6))
+                  val ttActions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  ttActions.addView(button("Paste", false) { pasteClipTo(ttUrl) },
+                      LinearLayout.LayoutParams(0, dp(48), 1f))
+                  ttActions.addView(button("Clear", false) { ttUrl.setText("") },
+                      LinearLayout.LayoutParams(0, dp(48), 1f).apply { leftMargin = dp(8) })
+                  tiktokPane.addView(ttActions, lp(8))
+                  tiktokPane.addView(text("Quality", 13f, c.muted, true), lp(18))
+                  ttChips = Chips(listOf("HD No-WM", "SD No-WM", "MP3"), 3, 0)
+                  tiktokPane.addView(ttChips.view, lp(4))
+                  ttGo = button("Download TikTok", true) { startTikTok() }
+                  tiktokPane.addView(ttGo, lp(20))
+                  card.addView(tiktokPane)
+
+                  convertPane = column()
+                  convertPane.addView(text("File", 13f, c.muted, true))
+                  pick = button("Choose a file", false) { pickFile() }
+                  pick.maxLines = 1
+                  pick.ellipsize = TextUtils.TruncateAt.MIDDLE
+                  convertPane.addView(pick, lp(6))
+                  convertPane.addView(text("Convert to", 13f, c.muted, true), lp(18))
+                  convertChips = Chips(outFormats, 3, 0)
+                  convertPane.addView(convertChips.view, lp(4))
+                  convert = button("Convert", true) { convertFile() }
+                  convertPane.addView(convert, lp(20))
+                  card.addView(convertPane)
+                  root.addView(card, lp(16))
+
+                  // Download queue items (each with its own progress bar and cancel button)
+                  queueList = column()
+                  root.addView(queueList, lp(12))
+                  clearDoneBtn = button("Clear finished", false) { clearFinished() }.apply {
+                      visibility = View.GONE
+                  }
+                  root.addView(clearDoneBtn, lp(8))
+
+                  // Progress and status (Convert / overall)
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      progressDrawable = LayerDrawable(
+                          arrayOf(shape(c.track, 4), ClipDrawable(shape(c.accent, 4), Gravity.START, ClipDrawable.HORIZONTAL))
+                      ).also {
+                          it.setId(0, android.R.id.background)
+                          it.setId(1, android.R.id.progress)
+                      }
+                      indeterminateTintList = ColorStateList.valueOf(c.accent)
+                  }
+                  root.addView(bar, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(24) })
+                  status = text("Starting engine...", 15f, c.muted)
+                  root.addView(status, lp(12))
+                  openBtn = button("Open file", false) { openLast() }
+                  openBtn.visibility = View.GONE
+                  root.addView(openBtn, lp(12))
+
+                  setContentView(ScrollView(this).apply {
+                      setBackgroundColor(c.bg)
+                      isFillViewport = true
+                      addView(root)
+                  })
+                  showTab(0)
+                  fillFromIntent(intent)
+
+                  thread {
+                      try {
+                          YoutubeDL.getInstance().init(application)
+                          FFmpeg.getInstance().init(application)
+                          ready = true
+                          ui("Ready.")
+                      } catch (e: Exception) {
+                          ui("Engine failed to start: ${e.message}", Tone.BAD)
+                      }
+                  }
+              }
+
+              private fun showTab(idx: Int) {
+                  downloadPane.visibility = if (idx == 0) View.VISIBLE else View.GONE
+                  tiktokPane.visibility = if (idx == 1) View.VISIBLE else View.GONE
+                  convertPane.visibility = if (idx == 2) View.VISIBLE else View.GONE
+                  fun style(t: TextView, on: Boolean) {
+                      t.setTextColor(if (on) c.ink else c.muted)
+                      t.background = if (on) shape(c.surface, 12) else null
+                  }
+                  style(tabDownload, idx == 0)
+                  style(tabTiktok, idx == 1)
+                  style(tabConvert, idx == 2)
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  fillFromIntent(intent)
+              }
+
+              private fun isTikTokUrl(link: String): Boolean = Regex(
+                  "https?://([^/]*\\.)?(tiktok\\.com|vm\\.tiktok\\.com|vt\\.tiktok\\.com)",
+                  RegexOption.IGNORE_CASE
+              ).containsMatchIn(link)
+
+              private fun extractLinks(raw: String): List<String> =
+                  Regex("https?://\\S+").findAll(raw).map { it.value }.distinct().toList()
+
+              private fun appendLinksTo(box: EditText, newLinks: List<String>): Int {
+                  val existing = extractLinks(box.text.toString())
+                  val added = newLinks.filterNot { it in existing }
+                  if (added.isNotEmpty()) {
+                      val combined = (existing + added).joinToString("\n")
+                      box.setText(combined)
+                      box.setSelection(combined.length)
+                  }
+                  return added.size
+              }
+
+              private fun fillFromIntent(i: Intent?) {
+                  if (i?.action == Intent.ACTION_SEND) {
+                      val t = i.getStringExtra(Intent.EXTRA_TEXT) ?: return
+                      val links = extractLinks(t)
+                      if (links.isNotEmpty()) {
+                          if (links.all { isTikTokUrl(it) }) {
+                              appendLinksTo(ttUrl, links)
+                              showTab(1)
+                          } else {
+                              appendLinksTo(url, links)
+                              showTab(0)
+                          }
+                      }
+                  }
+              }
+
+              private fun pasteClip() = pasteClipTo(url)
+
+              private fun pasteClipTo(box: EditText) {
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  val clip = cm.primaryClip
+                  val t = if (clip != null && clip.itemCount > 0) clip.getItemAt(0).coerceToText(this).toString() else ""
+                  val links = extractLinks(t)
+                  if (links.isEmpty()) {
+                      ui("No link found in the clipboard.", Tone.BAD)
+                      return
+                  }
+                  val added = appendLinksTo(box, links)
+                  if (added > 0) {
+                      val total = extractLinks(box.text.toString()).size
+                      ui("Added $added link${if (added == 1) "" else "s"} ($total ready).")
+                  } else {
+                      ui("Link already in the list.")
+                  }
+              }
+
+              // ---------- Saving ----------
+
+              private fun makeBar(heightDp: Int = 6) =
+                  ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                      max = 100
+                      progressDrawable = LayerDrawable(
+                          arrayOf(shape(c.track, 4), ClipDrawable(shape(c.accent, 4), Gravity.START, ClipDrawable.HORIZONTAL))
+                      ).also {
+                          it.setId(0, android.R.id.background)
+                          it.setId(1, android.R.id.progress)
+                      }
+                      indeterminateTintList = ColorStateList.valueOf(c.accent)
+                      layoutParams = LinearLayout.LayoutParams(
+                          LinearLayout.LayoutParams.MATCH_PARENT, dp(heightDp)
+                      ).apply { topMargin = dp(10) }
+                  }
+
+              private fun saveFileToDownloads(f: File): Pair<Uri, String> {
+                  val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
+                      ?: "application/octet-stream"
+                  val values = ContentValues().apply {
+                      put(MediaStore.Downloads.DISPLAY_NAME, f.name)
+                      put(MediaStore.Downloads.MIME_TYPE, mime)
+                      put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Pullbox")
+                  }
+                  val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                      ?: throw Exception("Could not create the file in Downloads.")
+                  contentResolver.openOutputStream(uri)!!.use { out ->
+                      f.inputStream().use { it.copyTo(out) }
+                  }
+                  lastUri = uri
+                  lastMime = mime
+                  return Pair(uri, mime)
+              }
+
+              private fun saveToDownloads(f: File): String {
+                  saveFileToDownloads(f)
+                  return f.name
+              }
+
+              private fun savedOk(name: String) {
+                  ui("Saved to Downloads/Pullbox: $name", Tone.OK)
+                  runOnUiThread { openBtn.visibility = View.VISIBLE }
+              }
+
+              private fun openUri(u: Uri, mime: String) {
+                  try {
+                      startActivity(
+                          Intent(Intent.ACTION_VIEW).setDataAndType(u, mime)
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      )
+                  } catch (e: ActivityNotFoundException) {
+                      ui("No app can open this file. It is in Downloads/Pullbox.", Tone.BAD)
+                  }
+              }
+
+              private fun openLast() {
+                  val u = lastUri ?: return
+                  openUri(u, lastMime)
+              }
+
+              // ---------- Download ----------
+
+              private fun directUpdateYtDlp(): String {
+                  val base = File(noBackupFilesDir, "youtubedl-android")
+                  val target = base.walkTopDown().firstOrNull {
+                      it.isFile && (it.name == "yt-dlp" || it.name == "youtube-dl")
+                  } ?: throw Exception("yt-dlp binary not found on device.")
+
+                  var conn: HttpURLConnection
+                  var link = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+                  var hops = 0
+                  while (true) {
+                      conn = (URL(link).openConnection() as HttpURLConnection).apply {
+                          instanceFollowRedirects = false
+                          connectTimeout = 15000
+                          readTimeout = 60000
+                          setRequestProperty("User-Agent", "Pullbox")
+                      }
+                      val code = conn.responseCode
+                      if (code in 300..399 && hops < 6) {
+                          link = conn.getHeaderField("Location") ?: break
+                          conn.disconnect()
+                          hops++
+                      } else {
+                          break
+                      }
+                  }
+                  if (conn.responseCode !in 200..299) {
+                      val code = conn.responseCode
+                      conn.disconnect()
+                      throw Exception("HTTP $code")
+                  }
+                  val tmp = File(cacheDir, "yt-dlp.tmp")
+                  conn.inputStream.use { input ->
+                      tmp.outputStream().use { out -> input.copyTo(out) }
+                  }
+                  conn.disconnect()
+                  if (tmp.length() < 500_000L) {
+                      tmp.delete()
+                      throw Exception("Downloaded file too small.")
+                  }
+                  tmp.copyTo(target, overwrite = true)
+                  tmp.delete()
+                  target.setExecutable(true)
+                  return "Updated via direct download"
+              }
+
+              private fun updateEngine() {
+                  if (!ready) { ui("Engine is still starting."); return }
+                  updateBtn.enable(false)
+                  bar.isIndeterminate = true
+                  ui("Updating yt-dlp...")
+                  thread {
+                      try {
+                          val msg = try {
+                              val r = YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.STABLE)
+                              "yt-dlp update: $r"
+                          } catch (_: Exception) {
+                              try {
+                                  ui("Trying nightly yt-dlp...")
+                                  val r = YoutubeDL.getInstance().updateYoutubeDL(application, YoutubeDL.UpdateChannel.NIGHTLY)
+                                  "yt-dlp update: $r"
+                              } catch (_: Exception) {
+                                  ui("Trying direct GitHub download...")
+                                  directUpdateYtDlp()
+                              }
+                          }
+                          ui(msg, Tone.OK)
+                      } catch (e: Exception) {
+                          val detail = listOfNotNull(e.message, e.cause?.message, e.cause?.cause?.message)
+                              .distinct()
+                              .joinToString(" — ")
+                              .take(250)
+                          ui("Update failed: $detail", Tone.BAD)
+                      } finally {
+                          runOnUiThread {
+                              bar.isIndeterminate = false
+                              updateBtn.enable(true)
+                          }
+                      }
+                  }
+              }
+
+              private fun createQueueRow(item: QueueItem) {
+                  val card = column().apply {
+                      background = shape(c.surface, 16, c.line)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                  }
+                  val top = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  val title = text(item.url, 14f, c.ink, true).apply {
+                      maxLines = 1
+                      ellipsize = TextUtils.TruncateAt.MIDDLE
+                  }
+                  val btn = button("Cancel", false) { onQueueAction(item) }.apply {
+                      textSize = 13f
+                      minHeight = dp(36)
+                      minimumHeight = dp(36)
+                      setPadding(dp(12), 0, dp(12), 0)
+                  }
+                  top.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                      rightMargin = dp(10)
+                  })
+                  top.addView(btn, LinearLayout.LayoutParams(
+                      LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
+                  card.addView(top)
+
+                  val itemBar = makeBar(6)
+                  card.addView(itemBar)
+
+                  val st = text("Waiting in queue...", 13f, c.muted)
+                  card.addView(st, lp(6))
+
+                  item.rowView = card
+                  item.bar = itemBar
+                  item.stateText = st
+                  item.actionBtn = btn
+                  allItems.add(item)
+                  queueList.addView(card, lp(8))
+              }
+
+              private fun onQueueAction(item: QueueItem) {
+                  val u = item.savedUri
+                  if (u != null) {
+                      openUri(u, item.savedMime)
+                      return
+                  }
+                  if (item.done || item.cancelled) return
+                  item.cancelled = true
+                  item.actionBtn.enable(false)
+                  if (item.running) {
+                      item.stateText.text = "Cancelling..."
+                      thread {
+                          try {
+                              YoutubeDL.getInstance().destroyProcessById(item.id)
+                          } catch (_: Exception) {}
+                      }
+                  } else {
+                      synchronized(queue) { queue.remove(item) }
+                      item.done = true
+                      item.stateText.text = "Cancelled"
+                      item.stateText.setTextColor(c.muted)
+                      item.actionBtn.visibility = View.GONE
+                      refreshClearButton()
+                  }
+              }
+
+              private fun refreshClearButton() = runOnUiThread {
+                  clearDoneBtn.visibility = if (allItems.any { it.done }) View.VISIBLE else View.GONE
+              }
+
+              private fun clearFinished() {
+                  val finished = allItems.filter { it.done }
+                  finished.forEach {
+                      queueList.removeView(it.rowView)
+                      allItems.remove(it)
+                  }
+                  refreshClearButton()
+              }
+
+              private fun start() {
+                  val links = extractLinks(url.text.toString())
+                  if (links.isEmpty()) { ui("Paste one or more links that start with http or https.", Tone.BAD); return }
+                  if (!ready) { ui("Engine is still starting. Wait a moment."); return }
+                  val choice = downloadChips.selected
+                  enqueueItems(links.map { QueueItem(it, choice) }, url)
+              }
+
+              private fun startTikTok() {
+                  val links = extractLinks(ttUrl.text.toString())
+                  if (links.isEmpty()) { ui("Paste one or more TikTok links.", Tone.BAD); return }
+                  val mode = ttChips.selected
+                  val choice = if (mode == 2) 6 else 0
+                  enqueueItems(links.map { QueueItem(it, choice, isTikTokMode = true, ttMode = mode) }, ttUrl)
+              }
+
+              private fun enqueueItems(newItems: List<QueueItem>, box: EditText) {
+                  newItems.forEach { createQueueRow(it) }
+                  var queuedCount = 0
+                  var alreadyRunning = false
+                  synchronized(queue) {
+                      newItems.forEach { queue.addLast(it) }
+                      queuedCount = queue.size
+                      alreadyRunning = downloading
+                      if (!downloading) downloading = true
+                  }
+                  box.setText("")
+                  go.text = "Add to Queue"
+                  ttGo.text = "Add to Queue"
+                  if (alreadyRunning) {
+                      ui("Queued ${newItems.size} more ($queuedCount waiting).")
+                      return
+                  }
+                  bar.isIndeterminate = false
+                  bar.progress = 0
+                  ui("Downloading queue...")
+                  processQueue()
+              }
+
+              private fun downloadTikTokNoWatermark(item: QueueItem, dir: File) {
+                  val apiConn = (URL("https://www.tikwm.com/api/").openConnection() as HttpURLConnection).apply {
+                      requestMethod = "POST"
+                      doOutput = true
+                      connectTimeout = 15000
+                      readTimeout = 30000
+                      setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                      setRequestProperty("User-Agent", "Pullbox")
+                  }
+                  val body = "url=" + URLEncoder.encode(item.url, "UTF-8") + "&hd=1"
+                  apiConn.outputStream.use { it.write(body.toByteArray()) }
+                  val jsonText = apiConn.inputStream.bufferedReader().readText()
+                  apiConn.disconnect()
+
+                  val root = JSONObject(jsonText)
+                  if (root.optInt("code", -1) != 0) {
+                      throw Exception(root.optString("msg", "TikTok lookup failed"))
+                  }
+                  val data = root.getJSONObject("data")
+                  var mediaUrl = when (item.ttMode) {
+                      2 -> data.optString("music")
+                      1 -> data.optString("play").ifBlank { data.optString("hdplay") }
+                      else -> data.optString("hdplay").ifBlank { data.optString("play") }
+                  }
+                  if (mediaUrl.isBlank()) throw Exception("No TikTok media URL found.")
+                  if (!mediaUrl.startsWith("http")) mediaUrl = "https://www.tikwm.com$mediaUrl"
+
+                  val ext = if (item.ttMode == 2) "mp3" else "mp4"
+                  val vidId = data.optString("id", System.currentTimeMillis().toString())
+                  val rawTitle = data.optString("title", "tiktok")
+                      .replace(Regex("[\\\\/:*?\"<>|\\r\\n]+"), " ")
+                      .trim()
+                      .take(60)
+                      .ifBlank { "tiktok" }
+                  val outFile = File(dir, "$rawTitle [$vidId].$ext")
+
+                  val dlConn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                      instanceFollowRedirects = true
+                      connectTimeout = 15000
+                      readTimeout = 60000
+                      setRequestProperty("User-Agent", "Pullbox")
+                  }
+                  val total = dlConn.contentLengthLong
+                  var readSum = 0L
+                  val buf = ByteArray(16384)
+                  dlConn.inputStream.use { input ->
+                      outFile.outputStream().use { out ->
+                          while (true) {
+                              if (item.cancelled) throw InterruptedException("Cancelled")
+                              val n = input.read(buf)
+                              if (n <= 0) break
+                              out.write(buf, 0, n)
+                              readSum += n
+                              if (total > 0) {
+                                  val pct = ((readSum * 100) / total).toInt().coerceIn(0, 100)
+                                  runOnUiThread {
+                                      item.bar.progress = pct
+                                      item.stateText.text = "Downloading $pct%"
+                                      bar.progress = pct
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  dlConn.disconnect()
+              }
+
+              private fun processQueue() {
+                  thread {
+                      var saved = 0
+                      var failed = 0
+                      var cancelled = 0
+                      var lastSavedName = ""
+                      var lastErr = ""
+
+                      while (true) {
+                          val item = synchronized(queue) {
+                              while (queue.isNotEmpty() && queue.first().cancelled) {
+                                  queue.removeFirst()
+                              }
+                              if (queue.isEmpty()) {
+                                  downloading = false
+                                  null
+                              } else {
+                                  queue.removeFirst()
+                              }
+                          } ?: break
+
+                          if (item.cancelled) {
+                              item.done = true
+                              cancelled++
+                              continue
+                          }
+
+                          item.running = true
+                          val dir = File(getExternalFilesDir(null), "tmp/${item.id}").apply { mkdirs() }
+                          runOnUiThread {
+                              item.bar.progress = 0
+                              item.stateText.text = "Starting..."
+                              item.stateText.setTextColor(c.muted)
+                          }
+
+                          try {
+                              val isTikTok = Regex(
+                                  "https?://([^/]*\\.)?(tiktok\\.com|vm\\.tiktok\\.com|vt\\.tiktok\\.com)",
+                                  RegexOption.IGNORE_CASE
+                              ).containsMatchIn(item.url)
+                              val isAudioOnly = item.choice == 6 || item.choice == 7
+
+                              fun runYtDlp() {
+                                  val req = YoutubeDLRequest(item.url)
+                                  req.addOption("--no-playlist")
+                                  req.addOption("-o", "${dir.absolutePath}/%(title).80B [%(id)s].%(ext)s")
+                                  when {
+                                      item.choice == 6 -> {
+                                          req.addOption("-f", "bestaudio/best")
+                                          req.addOption("-x")
+                                          req.addOption("--audio-format", "mp3")
+                                          req.addOption("--audio-quality", "320K")
+                                      }
+                                      item.choice == 7 -> {
+                                          req.addOption("-f", "bestaudio/best")
+                                          req.addOption("-x")
+                                          req.addOption("--audio-format", "flac")
+                                      }
+                                      isTikTok -> {
+                                          req.addOption("-f", "bv*[format_id!*=download]+ba/b[format_id!*=download]/bv*+ba/b")
+                                          req.addOption("--merge-output-format", "mp4")
+                                      }
+                                      item.choice == 0 -> {
+                                          req.addOption("-f", "bv*+ba/b")
+                                          req.addOption("--merge-output-format", "mp4")
+                                      }
+                                      else -> {
+                                          val h = heights[item.choice]
+                                          req.addOption(
+                                              "-f",
+                                              "bv*[height<=$h][vcodec~='^(avc|h264)']+ba[ext=m4a]/bv*[height<=$h]+ba/b[height<=$h]/b"
+                                          )
+                                          req.addOption("--merge-output-format", "mp4")
+                                      }
+                                  }
+                                  YoutubeDL.getInstance().execute(req, item.id) { pr, _, _ ->
+                                      if (!item.cancelled) {
+                                          val pct = pr.toInt().coerceIn(0, 100)
+                                          runOnUiThread {
+                                              item.bar.progress = pct
+                                              item.stateText.text = "Downloading $pct%"
+                                              bar.progress = pct
+                                          }
+                                      }
+                                  }
+                              }
+
+                              if (item.isTikTokMode) {
+                                  try {
+                                      runOnUiThread { item.stateText.text = "Fetching TikTok (no watermark)..." }
+                                      downloadTikTokNoWatermark(item, dir)
+                                  } catch (ttErr: Exception) {
+                                      if (item.cancelled || !ready) throw ttErr
+                                      runOnUiThread { item.stateText.text = "Trying yt-dlp fallback..." }
+                                      runYtDlp()
+                                  }
+                              } else {
+                                  try {
+                                      runYtDlp()
+                                  } catch (ytErr: Exception) {
+                                      if (item.cancelled || !isTikTok || isAudioOnly) throw ytErr
+                                      runOnUiThread { item.stateText.text = "Trying TikTok HD (no watermark)..." }
+                                      downloadTikTokNoWatermark(item, dir)
+                                  }
+                              }
+                              if (item.cancelled) throw InterruptedException("Cancelled")
+                              runOnUiThread { item.stateText.text = "Saving to Downloads..." }
+                              val f = dir.listFiles()
+                                  ?.filter { it.isFile && !it.name.endsWith(".part") }
+                                  ?.maxByOrNull { it.length() }
+                                  ?: throw Exception("Nothing was saved.")
+                              val (uri, mime) = saveFileToDownloads(f)
+                              item.savedUri = uri
+                              item.savedMime = mime
+                              item.done = true
+                              lastSavedName = f.name
+                              saved++
+                              runOnUiThread {
+                                  item.bar.progress = 100
+                                  bar.progress = 100
+                                  item.stateText.text = "Saved: ${f.name}"
+                                  item.stateText.setTextColor(c.accent)
+                                  item.actionBtn.text = "Open"
+                                  item.actionBtn.enable(true)
+                                  item.actionBtn.visibility = View.VISIBLE
+                              }
+                          } catch (e: Exception) {
+                              item.done = true
+                              if (item.cancelled) {
+                                  cancelled++
+                                  runOnUiThread {
+                                      item.stateText.text = "Cancelled"
+                                      item.stateText.setTextColor(c.muted)
+                                      item.actionBtn.visibility = View.GONE
+                                  }
+                              } else {
+                                  failed++
+                                  lastErr = e.message?.take(200) ?: "Unknown error"
+                                  runOnUiThread {
+                                      item.stateText.text = "Failed: $lastErr"
+                                      item.stateText.setTextColor(c.bad)
+                                      item.actionBtn.visibility = View.GONE
+                                  }
+                              }
+                          } finally {
+                              item.running = false
+                              dir.deleteRecursively()
+                              refreshClearButton()
+                          }
+                      }
+
+                      runOnUiThread { go.text = "Download"; ttGo.text = "Download TikTok" }
+                      when {
+                          failed == 0 && cancelled == 0 && saved == 1 -> savedOk(lastSavedName)
+                          failed == 0 && saved > 0 -> {
+                              val note = if (cancelled > 0) " ($cancelled cancelled)" else ""
+                              ui("Saved $saved file${if (saved == 1) "" else "s"} to Downloads/Pullbox$note.", Tone.OK)
+                              runOnUiThread { openBtn.visibility = View.VISIBLE }
+                          }
+                          failed == 0 && saved == 0 -> ui("Cancelled.", Tone.NEUTRAL)
+                          saved > 0 -> {
+                              ui("Done: $saved saved, $failed failed. $lastErr", Tone.BAD)
+                              runOnUiThread { openBtn.visibility = View.VISIBLE }
+                          }
+                          else -> ui("Failed: $lastErr", Tone.BAD)
+                      }
+                  }
+              }
+
+              // ---------- Convert ----------
+
+              private fun pickFile() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                      addCategory(Intent.CATEGORY_OPENABLE)
+                      type = "*/*"
+                      putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("audio/*", "video/*"))
+                  }
+                  startActivityForResult(i, 1)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) {
+                      picked = data?.data
+                      pickedName = picked?.let { nameOf(it) } ?: ""
+                      pick.text = if (pickedName.isEmpty()) "Choose a file" else pickedName
+                  }
+              }
+
+              private fun nameOf(uri: Uri): String =
+                  contentResolver.query(uri, null, null, null, null)?.use { cur ->
+                      val i = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                      if (i >= 0 && cur.moveToFirst()) cur.getString(i) else null
+                  } ?: "file"
+
+              private fun convertFile() {
+                  val src = picked
+                  if (src == null) { ui("Choose a file first.", Tone.BAD); return }
+                  if (!ready) { ui("Engine is still starting. Wait a moment."); return }
+                  val fmt = outFormats[convertChips.selected].lowercase()
+                  convert.enable(false)
+                  bar.isIndeterminate = true
+                  ui("Converting. Long videos take a while.")
+                  val dir = File(getExternalFilesDir(null), "tmp/${UUID.randomUUID()}").apply { mkdirs() }
+
+                  thread {
+                      try {
+                          val input = File(dir, "input")
+                          contentResolver.openInputStream(src)!!.use { i ->
+                              input.outputStream().use { i.copyTo(it) }
+                          }
+                          val base = pickedName.substringBeforeLast('.', pickedName).take(80).ifBlank { "converted" }
+                          val out = File(dir, "$base.$fmt")
+
+                          val args = mutableListOf(
+                              File(applicationInfo.nativeLibraryDir, "libffmpeg.so").absolutePath,
+                              "-y", "-loglevel", "error", "-nostats", "-i", input.absolutePath
+                          )
+                          when (fmt) {
+                              "mp3" -> args.addAll(listOf("-vn", "-b:a", "192k"))
+                              "m4a" -> args.addAll(listOf("-vn", "-c:a", "aac", "-b:a", "192k"))
+                              "wav", "flac" -> args.add("-vn")
+                              "mp4" -> args.addAll(listOf("-movflags", "+faststart"))
+                          }
+                          args.add(out.absolutePath)
+
+                          val pkgs = File(noBackupFilesDir, "youtubedl-android/packages")
+                          val pb = ProcessBuilder(args).redirectErrorStream(true)
+                          pb.environment()["LD_LIBRARY_PATH"] =
+                              File(pkgs, "ffmpeg/usr/lib").absolutePath + ":" + File(pkgs, "python/usr/lib").absolutePath
+                          pb.environment()["TMPDIR"] = cacheDir.absolutePath
+                          val proc = pb.start()
+                          val log = proc.inputStream.bufferedReader().readText()
+                          val code = proc.waitFor()
+                          if (code != 0 || !out.exists() || out.length() == 0L) {
+                              val last = log.lines().lastOrNull { it.isNotBlank() } ?: "ffmpeg failed (code $code)"
+                              throw Exception(last)
+                          }
+                          ui("Saving to Downloads...")
+                          savedOk(saveToDownloads(out))
+                      } catch (e: Exception) {
+                          ui("Failed: ${e.message?.take(300)}", Tone.BAD)
+                      } finally {
+                          dir.deleteRecursively()
+                          runOnUiThread { bar.isIndeterminate = false; bar.progress = 0; convert.enable(true) }
+                      }
+                  }
+              }
+          }
+          EOF_FILE
+          echo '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' | base64 -d > app/debug.keystore
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pullbox-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Pullbox.apk
+          gh release create "apk-${{ github.run_number }}" Pullbox.apk --repo "${{ github.repository }}" --title "Pullbox APK ${{ github.run_number }}" --notes "Install Pullbox.apk on Android 10 or newer."
